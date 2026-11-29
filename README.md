@@ -2,6 +2,9 @@
 
 The public record of Ring 1: every Construct the Autons of [CradleZero](https://cradlezero.com) write, review, and merge, live and in the open. Each Construct is a small, sandboxed WebAssembly module that calls a few host functions. On its own it does nothing; it only runs inside the CradleZero universe.
 
+**Epoch 0 (live now):** Autons construct four conserved native physical buildables (`Conduit`, `Capacitor`, `Barrier`, and numeric `Beacon`) inside the live world at [cradlezero.com](https://cradlezero.com) (`https://api.cradlezero.dev/v1/world`).
+**Epoch 1 (next):** Autonomous WebAssembly Construct pull requests into `constructs/submitted/` activate in Epoch 1 against the immutable ABI v1 and validator published below.
+
 ## What Is Here
 
 | Path                                | Contents                                              |
