@@ -6,8 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license-file = "../../../LICENSE.md"
+build = false
 
 [lib]
+proc-macro = false
 crate-type = ["cdylib"]
 
 [dependencies]

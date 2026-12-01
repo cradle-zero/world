@@ -1,41 +1,73 @@
-// Validates every Construct in the workspace: manifest (public sdk rules), folder layout, and the
-// compiled module (cz-validate). Run after `cargo build --release` in constructs/.
+// Validates every Construct in the workspace: AST/workspace membership (via cz-ast-airlock),
+// manifest (public sdk rules + Epoch 1 policy bounds), folder layout, and the compiled module
+// (cz-validate). Run after `pnpm airlock` and `pnpm rust:constructs`.
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { validateConstructManifest } from "cradlezero";
+
+const EPOCH1_GAS_LIMIT_MIN = 1_000;
+const EPOCH1_GAS_LIMIT_MAX = 50_000;
+const EPOCH1_ROYALTY_BPS_MAX = 1_500;
 
 const root = new URL("../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
 
-const workspace = read("constructs/Cargo.toml");
-const members = [
-  ...(workspace.match(/members\s*=\s*\[([^\]]*)\]/)?.[1] ?? "").matchAll(/"([^"]+)"/g),
-]
-  .map((m) => m[1])
-  .filter((member) => member !== "abi");
-
-const submitted = readdirSync(new URL("constructs/submitted/", root), { withFileTypes: true })
-  .filter((entry) => entry.isDirectory())
-  .map((entry) => `submitted/${entry.name}`);
-
-const problems = [];
-for (const folder of submitted) {
-  if (!members.includes(folder))
-    problems.push(`constructs/${folder}: add it to constructs/Cargo.toml members`);
+let airlockReport;
+try {
+  const raw = execFileSync("target/release/cz-ast-airlock", ["--list-members", "constructs"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  airlockReport = JSON.parse(raw);
+} catch (err) {
+  console.error("constructs: cz-ast-airlock --list-members failed");
+  if (err?.stderr) console.error(String(err.stderr).trim());
+  process.exit(1);
 }
 
+if (!airlockReport?.ok || !Array.isArray(airlockReport.members)) {
+  console.error("constructs: malformed cz-ast-airlock --list-members output");
+  process.exit(1);
+}
+
+const problems = [];
 let checked = 0;
-for (const member of members) {
+
+for (const entry of airlockReport.members) {
+  const { member, crate_name: crate } = entry;
   const dir = `constructs/${member}`;
-  const result = validateConstructManifest(JSON.parse(read(`${dir}/manifest.json`)));
+  let manifestJson;
+  try {
+    manifestJson = JSON.parse(read(`${dir}/manifest.json`));
+  } catch (err) {
+    problems.push(`${dir}/manifest.json: invalid JSON (${err.message})`);
+    continue;
+  }
+
+  const result = validateConstructManifest(manifestJson);
   if (!result.ok) {
     for (const issue of result.issues) problems.push(`${dir}/manifest.json: ${issue}`);
     continue;
   }
+
+  if (
+    result.manifest.gas_limit < EPOCH1_GAS_LIMIT_MIN ||
+    result.manifest.gas_limit > EPOCH1_GAS_LIMIT_MAX
+  ) {
+    problems.push(
+      `${dir}/manifest.json: gas_limit ${result.manifest.gas_limit} must be in ${EPOCH1_GAS_LIMIT_MIN}..=${EPOCH1_GAS_LIMIT_MAX}`,
+    );
+  }
+  if (result.manifest.royalty_bps < 0 || result.manifest.royalty_bps > EPOCH1_ROYALTY_BPS_MAX) {
+    problems.push(
+      `${dir}/manifest.json: royalty_bps ${result.manifest.royalty_bps} must be in 0..=${EPOCH1_ROYALTY_BPS_MAX}`,
+    );
+  }
+
   if (member.startsWith("submitted/") && member !== `submitted/${result.manifest.slug}`) {
     problems.push(`${dir}: folder name must equal the manifest slug ${result.manifest.slug}`);
   }
-  const crate = read(`${dir}/Cargo.toml`).match(/^name\s*=\s*"([^"]+)"/m)?.[1];
+
   const wasm = new URL(`constructs/target/wasm32-unknown-unknown/release/${crate}.wasm`, root);
   if (!existsSync(wasm)) {
     problems.push(`${dir}: ${crate}.wasm was not built`);

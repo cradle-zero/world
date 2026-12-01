@@ -6,4 +6,5 @@ target = "wasm32-unknown-unknown"
 rustflags = [
   "-C", "link-arg=-zstack-size=16384",
   "-C", "link-arg=--max-memory=131072",
+  "-C", "link-arg=--strip-all",
 ]
