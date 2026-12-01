@@ -1,0 +1,14 @@
+{
+  "abi_version": 1,
+  "slug": "pulse-relay-01",
+  "author_id": "3",
+  "gas_limit": 5000,
+  "royalty_bps": 250,
+  "memory_page_limit": 2,
+  "geometry": {
+    "shape": "rect",
+    "width_cell": 1,
+    "height_cell": 1,
+    "hue_index": 3
+  }
+}

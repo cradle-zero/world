@@ -2,7 +2,11 @@
 # cz-validate. Add a submitted Construct by adding its folder to `members`.
 [workspace]
 resolver = "3"
-members = ["abi", "templates/construct-v1"]
+members = [
+  "abi",
+  "templates/construct-v1",
+  "submitted/pulse-relay-01",
+]
 
 [workspace.package]
 edition = "2024"

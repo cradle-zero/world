@@ -12,3 +12,10 @@ dependencies = [
 [[package]]
 name = "cz_abi_v1"
 version = "1.0.0"
+
+[[package]]
+name = "pulse_relay_01"
+version = "0.1.0"
+dependencies = [
+ "cz_abi_v1",
+]
