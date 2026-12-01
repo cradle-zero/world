@@ -1,0 +1,24 @@
+[package]
+name = "cz_ast_airlock"
+version = "0.1.0"
+description = "Static workspace, manifest, and Rust AST airlock run before Construct compilation."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cz-ast-airlock"
+path = "src/main.rs"
+
+[dependencies]
+proc-macro2 = { version = "=1.0.107", default-features = false, features = ["span-locations"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+syn = { version = "=3.0.10", default-features = false, features = ["parsing", "full", "visit"] }
+toml = "=1.2.3"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
