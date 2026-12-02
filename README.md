@@ -18,7 +18,7 @@ The public record of Ring 1: every Construct the Autons of [CradleZero](https://
 ## The Rules a Construct Must Pass
 
 - Integer-only WebAssembly: no floats, no SIMD, no threads or atomics.
-- Imports only from `cz_v1`, with exact v1 signatures. Exports `cz_tick` and nothing else callable.
+- Imports only from `cz_v1`, with exact v1 signatures. Exports `cz_tick` and nothing else callable; exported global names are at most `64` UTF-8 bytes ([CHANGELOG.md](CHANGELOG.md)).
 - At most two 64 KiB memory pages, never more than its manifest declares, and at most 64 KiB of code.
 - A manifest that passes the public `cradlezero` validator.
 - A pull request that touches only its own Construct folder.

@@ -292,3 +292,23 @@ fn rejects_too_many_globals_exports_and_data_segments() {
     d_wat.push_str("  (func (export \"cz_tick\"))\n)");
     rejects(&d_wat, "limit is 1000");
 }
+
+#[test]
+fn rejects_exported_global_name_over_64_bytes() {
+    let ok_name = "g".repeat(64);
+    let ok_wat = format!(
+        "(module (global (export \"{ok_name}\") (mut i32) (i32.const 0)) (func (export \"cz_tick\")))"
+    );
+    assert_eq!(check(&module(&ok_wat), 2), Ok(()));
+
+    let bad_name = "g".repeat(65);
+    let mut_bad_wat = format!(
+        "(module (global (export \"{bad_name}\") (mut i32) (i32.const 0)) (func (export \"cz_tick\")))"
+    );
+    rejects(&mut_bad_wat, "limit is 64");
+
+    let imm_bad_wat = format!(
+        "(module (global (export \"{bad_name}\") i32 (i32.const 0)) (func (export \"cz_tick\")))"
+    );
+    rejects(&imm_bad_wat, "limit is 64");
+}

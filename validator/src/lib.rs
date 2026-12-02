@@ -26,6 +26,8 @@ pub const MAX_TABLE_ELEMENTS: u64 = 64;
 pub const MAX_MEMORIES: u32 = 1;
 pub const MAX_GLOBALS: u32 = 64;
 pub const MAX_EXPORTS: u32 = 16;
+/// Maximum UTF-8 byte length of an exported global name.
+pub const MAX_EXPORT_GLOBAL_NAME_BYTES: usize = 64;
 pub const MAX_ELEMENT_SEGMENTS: u32 = 1_000;
 pub const MAX_DATA_SEGMENTS: u32 = 1_000;
 pub const MAX_LOCALS_PER_FUNCTION: u32 = 256;
@@ -283,6 +285,12 @@ pub fn check(bytes: &[u8], manifest_page_limit: u64) -> Result<(), Vec<String>> 
                             }
                         }
                         ExternalKind::Global => {
+                            if export.name.len() > MAX_EXPORT_GLOBAL_NAME_BYTES {
+                                issues.push(format!(
+                                    "exported global name is {} bytes; limit is {MAX_EXPORT_GLOBAL_NAME_BYTES}",
+                                    export.name.len()
+                                ));
+                            }
                             exported_globals.insert(export.index);
                         }
                         _ => issues.push(format!(
