@@ -15,6 +15,7 @@ on:
       ]
   push:
     branches: [main, "release/v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -28,6 +29,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Verify workflow_dispatch release ref
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          ref = os.environ.get("GITHUB_REF", "")
+          allowed = re.compile(
+              r"^refs/(?:heads/(?:main|release/v[0-9]+\.[0-9]+)|tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?)$"
+          )
+          if not allowed.fullmatch(ref):
+              print(
+                  f"gate: BLOCKED: workflow_dispatch is restricted to main, release/vX.Y, or release tags (got {ref!r}); toggle a benign PR label for PR webhook drops",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print(f"workflow_dispatch ref guard: ok ({ref})")
+          PY
       - name: Draft and hold guard
         if: github.event_name == 'pull_request'
         run: |
