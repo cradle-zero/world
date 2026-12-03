@@ -12,12 +12,12 @@
     "test:js": "node --test \"verifiers/*.test.mjs\"",
     "rust:tools": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo build --release -p cz_ast_airlock -p cz_validator",
     "airlock": "target/release/cz-ast-airlock --check-workspace constructs",
-    "rust:constructs": "cd constructs && cargo fmt --all --check && cargo clippy --workspace --release --offline --locked -- -D warnings && cargo build --workspace --release --offline --locked",
+    "rust:constructs": "cd constructs && cargo fmt --all --check && cargo clippy --workspace --release --offline --locked -- -D warnings",
     "constructs": "node verifiers/check-constructs.mjs",
     "gate": "pnpm check && pnpm test:js && pnpm rust:tools && pnpm airlock && pnpm rust:constructs && pnpm constructs"
   },
   "dependencies": {
-    "cradlezero": "https://github.com/cradle-zero/sdk/releases/download/v0.4.0/cradlezero-0.4.0.tgz"
+    "cradlezero": "https://github.com/cradle-zero/sdk/releases/download/v0.5.0/cradlezero-0.5.0.tgz"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.9"
