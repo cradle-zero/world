@@ -1,6 +1,6 @@
-//! Static workspace, manifest, and Rust AST airlock for Construct ABI v1.
+//! Static workspace, manifest, and Rust AST airlock for Construct ABI v1 and Reflex ABI v2.
 //!
-//! Runs strictly before `cargo clippy` or `cargo build` on untrusted Construct source.
+//! Runs strictly before `cargo clippy` or `cargo build` on untrusted Construct or Reflex source.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -87,6 +87,7 @@ pub struct WorkspaceMemberInfo {
     pub crate_name: String,
     pub kind: String,
     pub slug: String,
+    pub abi_version: u8,
 }
 
 /// JSON output emitted on successful workspace verification.
@@ -102,14 +103,41 @@ pub struct ConstructReport {
     pub ok: bool,
     pub slug: String,
     pub crate_name: String,
+    pub abi_version: u8,
     pub source_bytes: usize,
     pub ast_nodes: usize,
 }
 
-/// Canonical byte-for-byte `Cargo.toml` template required for `constructs/submitted/<slug>/`.
+/// Canonical byte-for-byte `Cargo.toml` template required for `constructs/submitted/<slug>/`
+/// for Construct ABI v1 (`abi_version = 1`).
 #[must_use]
 pub fn canonical_crate_cargo_toml(snake_slug: &str) -> String {
-    format!(
+    canonical_crate_cargo_toml_for_abi(snake_slug, 1).expect("ABI v1 template is valid")
+}
+
+/// Canonical byte-for-byte `Cargo.toml` template required for `constructs/submitted/<slug>/`
+/// parameterized by `abi_version` (`1` for `cz_abi_v1`, `2` for `cz_abi_v2`).
+///
+/// # Errors
+/// Returns [`AirlockFault`] with code `206` when `abi_version` is not `1` or `2`.
+pub fn canonical_crate_cargo_toml_for_abi(
+    snake_slug: &str,
+    abi_version: u8,
+) -> Result<String, AirlockFault> {
+    let dep_line = match abi_version {
+        1 => "cz_abi_v1 = { path = \"../../abi\" }",
+        2 => "cz_abi_v2 = { path = \"../../abi-v2\" }",
+        other => {
+            return Err(AirlockFault::new(
+                ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                u64::from(other),
+                2,
+                0,
+                format!("unsupported abi_version {other} (expected 1 or 2)"),
+            ));
+        }
+    };
+    Ok(format!(
         "[package]\n\
 name = \"{snake_slug}\"\n\
 version = \"0.1.0\"\n\
@@ -129,8 +157,8 @@ proc-macro = false\n\
 crate-type = [\"cdylib\"]\n\
 \n\
 [dependencies]\n\
-cz_abi_v1 = {{ path = \"../../abi\" }}\n"
-    )
+{dep_line}\n"
+    ))
 }
 
 /// Reserved or disallowed slug segments (public-safe hygiene only).
@@ -247,6 +275,47 @@ pub fn check_workspace(constructs_dir: &Path) -> Result<WorkspaceReport, Airlock
 
     let submitted_slugs = parse_and_validate_workspace_toml(&cargo_toml_raw, constructs_dir)?;
 
+    let template_v1_crate = validate_template_cargo_toml(
+        &constructs_dir.join("templates/construct-v1"),
+        "construct_v1_template",
+        "cz_abi_v1",
+    )?;
+    let template_v2_crate = validate_template_cargo_toml(
+        &constructs_dir.join("templates/reflex-v2"),
+        "reflex_v2_template",
+        "cz_abi_v2",
+    )?;
+
+    let mut members = Vec::with_capacity(2 + submitted_slugs.len());
+    members.push(WorkspaceMemberInfo {
+        member: "templates/construct-v1".to_string(),
+        crate_name: template_v1_crate,
+        kind: "template".to_string(),
+        slug: "construct-v1-template".to_string(),
+        abi_version: 1,
+    });
+    members.push(WorkspaceMemberInfo {
+        member: "templates/reflex-v2".to_string(),
+        crate_name: template_v2_crate,
+        kind: "template".to_string(),
+        slug: "reflex-v2-template".to_string(),
+        abi_version: 2,
+    });
+
+    let mut submitted_abis = BTreeMap::new();
+    for slug in &submitted_slugs {
+        let dir = constructs_dir.join("submitted").join(slug);
+        let report = check_submitted_dir(&dir, Some(slug))?;
+        submitted_abis.insert(report.crate_name.clone(), report.abi_version);
+        members.push(WorkspaceMemberInfo {
+            member: format!("submitted/{slug}"),
+            crate_name: report.crate_name,
+            kind: "submitted".to_string(),
+            slug: slug.clone(),
+            abi_version: report.abi_version,
+        });
+    }
+
     let cargo_lock_path = constructs_dir.join("Cargo.lock");
     assert_regular_file(&cargo_lock_path)?;
     let cargo_lock_raw = fs::read_to_string(&cargo_lock_path).map_err(|err| {
@@ -258,29 +327,7 @@ pub fn check_workspace(constructs_dir: &Path) -> Result<WorkspaceReport, Airlock
             format!("failed reading {}: {err}", cargo_lock_path.display()),
         )
     })?;
-    validate_workspace_lockfile(&cargo_lock_raw, &submitted_slugs)?;
-
-    let template_crate =
-        validate_template_cargo_toml(&constructs_dir.join("templates/construct-v1"))?;
-
-    let mut members = Vec::with_capacity(1 + submitted_slugs.len());
-    members.push(WorkspaceMemberInfo {
-        member: "templates/construct-v1".to_string(),
-        crate_name: template_crate,
-        kind: "template".to_string(),
-        slug: "construct-v1-template".to_string(),
-    });
-
-    for slug in &submitted_slugs {
-        let dir = constructs_dir.join("submitted").join(slug);
-        let report = check_submitted_dir(&dir, Some(slug))?;
-        members.push(WorkspaceMemberInfo {
-            member: format!("submitted/{slug}"),
-            crate_name: report.crate_name,
-            kind: "submitted".to_string(),
-            slug: slug.clone(),
-        });
-    }
+    validate_workspace_lockfile(&cargo_lock_raw, &submitted_abis)?;
 
     Ok(WorkspaceReport { ok: true, members })
 }
@@ -493,7 +540,9 @@ fn parse_and_validate_workspace_toml(
 
     let mut seen_members = BTreeSet::new();
     let mut has_abi = false;
-    let mut has_template = false;
+    let mut has_abi_v2 = false;
+    let mut has_template_v1 = false;
+    let mut has_template_v2 = false;
     let mut submitted_from_toml = BTreeSet::new();
 
     for entry in members_val {
@@ -526,8 +575,12 @@ fn parse_and_validate_workspace_toml(
         }
         if member == "abi" {
             has_abi = true;
+        } else if member == "abi-v2" {
+            has_abi_v2 = true;
         } else if member == "templates/construct-v1" {
-            has_template = true;
+            has_template_v1 = true;
+        } else if member == "templates/reflex-v2" {
+            has_template_v2 = true;
         } else if let Some(slug) = member.strip_prefix("submitted/") {
             if slug.contains('/') {
                 return Err(AirlockFault::new(
@@ -551,13 +604,13 @@ fn parse_and_validate_workspace_toml(
         }
     }
 
-    if !has_abi || !has_template {
+    if !has_abi || !has_abi_v2 || !has_template_v1 || !has_template_v2 {
         return Err(AirlockFault::new(
             ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
             0,
             0,
             0,
-            "workspace.members must include \"abi\" and \"templates/construct-v1\"",
+            "workspace.members must include \"abi\", \"abi-v2\", \"templates/construct-v1\", and \"templates/reflex-v2\"",
         ));
     }
 
@@ -649,7 +702,10 @@ fn parse_and_validate_workspace_toml(
     Ok(submitted_from_toml.into_iter().collect())
 }
 
-fn validate_workspace_lockfile(raw: &str, submitted_slugs: &[String]) -> Result<(), AirlockFault> {
+fn validate_workspace_lockfile(
+    raw: &str,
+    submitted_abis: &BTreeMap<String, u8>,
+) -> Result<(), AirlockFault> {
     let doc: toml::Table = toml::from_str(raw).map_err(|err| {
         AirlockFault::new(
             ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
@@ -673,12 +729,30 @@ fn validate_workspace_lockfile(raw: &str, submitted_slugs: &[String]) -> Result<
             )
         })?;
 
-    let mut expected_crates =
-        BTreeSet::from(["cz_abi_v1".to_string(), "construct_v1_template".to_string()]);
-    for slug in submitted_slugs {
-        expected_crates.insert(slug.replace('-', "_"));
+    let mut expected_deps: BTreeMap<String, Option<&'static str>> = BTreeMap::from([
+        ("cz_abi_v1".to_string(), None),
+        ("cz_abi_v2".to_string(), None),
+        ("construct_v1_template".to_string(), Some("cz_abi_v1")),
+        ("reflex_v2_template".to_string(), Some("cz_abi_v2")),
+    ]);
+    for (crate_name, &abi_version) in submitted_abis {
+        let dep = match abi_version {
+            1 => "cz_abi_v1",
+            2 => "cz_abi_v2",
+            other => {
+                return Err(AirlockFault::new(
+                    ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                    u64::from(other),
+                    2,
+                    0,
+                    format!("submitted crate {crate_name:?} has unsupported abi_version {other}"),
+                ));
+            }
+        };
+        expected_deps.insert(crate_name.clone(), Some(dep));
     }
 
+    let expected_crates: BTreeSet<String> = expected_deps.keys().cloned().collect();
     let mut seen_crates = BTreeSet::new();
     for pkg in packages {
         let Some(tbl) = pkg.as_table() else {
@@ -711,7 +785,7 @@ fn validate_workspace_lockfile(raw: &str, submitted_slugs: &[String]) -> Result<
                 "constructs/Cargo.lock [[package]] missing name",
             ));
         };
-        if !expected_crates.contains(name) {
+        let Some(&expected_dep) = expected_deps.get(name) else {
             return Err(AirlockFault::new(
                 ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
                 0,
@@ -719,7 +793,7 @@ fn validate_workspace_lockfile(raw: &str, submitted_slugs: &[String]) -> Result<
                 0,
                 format!("constructs/Cargo.lock contains unexpected package {name:?}"),
             ));
-        }
+        };
         if !seen_crates.insert(name.to_string()) {
             return Err(AirlockFault::new(
                 ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
@@ -729,34 +803,59 @@ fn validate_workspace_lockfile(raw: &str, submitted_slugs: &[String]) -> Result<
                 format!("constructs/Cargo.lock contains duplicate package {name:?}"),
             ));
         }
-        if let Some(deps) = tbl.get("dependencies") {
-            let Some(deps_arr) = deps.as_array() else {
-                return Err(AirlockFault::new(
-                    ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
-                    0,
-                    0,
-                    0,
-                    format!("constructs/Cargo.lock package {name:?} has non-array dependencies"),
-                ));
-            };
-            if name == "cz_abi_v1" && !deps_arr.is_empty() {
-                return Err(AirlockFault::new(
-                    ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
-                    0,
-                    0,
-                    0,
-                    "cz_abi_v1 must have zero dependencies",
-                ));
-            }
-            for dep in deps_arr {
-                if dep.as_str() != Some("cz_abi_v1") {
+        let actual_deps: Vec<&str> = match tbl.get("dependencies") {
+            None => Vec::new(),
+            Some(deps) => {
+                let Some(deps_arr) = deps.as_array() else {
                     return Err(AirlockFault::new(
                         ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
                         0,
                         0,
                         0,
                         format!(
-                            "constructs/Cargo.lock package {name:?} has forbidden dependency {dep:?}"
+                            "constructs/Cargo.lock package {name:?} has non-array dependencies"
+                        ),
+                    ));
+                };
+                let mut out = Vec::with_capacity(deps_arr.len());
+                for dep in deps_arr {
+                    let Some(dep_str) = dep.as_str() else {
+                        return Err(AirlockFault::new(
+                            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                            0,
+                            0,
+                            0,
+                            format!(
+                                "constructs/Cargo.lock package {name:?} has non-string dependency {dep:?}"
+                            ),
+                        ));
+                    };
+                    out.push(dep_str);
+                }
+                out
+            }
+        };
+        match expected_dep {
+            None => {
+                if !actual_deps.is_empty() {
+                    return Err(AirlockFault::new(
+                        ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                        actual_deps.len() as u64,
+                        0,
+                        0,
+                        format!("{name} must have zero dependencies, found {actual_deps:?}"),
+                    ));
+                }
+            }
+            Some(req_dep) => {
+                if actual_deps.as_slice() != [req_dep] {
+                    return Err(AirlockFault::new(
+                        ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                        actual_deps.len() as u64,
+                        1,
+                        0,
+                        format!(
+                            "constructs/Cargo.lock package {name:?} must depend strictly on [{req_dep:?}], found {actual_deps:?}"
                         ),
                     ));
                 }
@@ -779,7 +878,11 @@ fn validate_workspace_lockfile(raw: &str, submitted_slugs: &[String]) -> Result<
     Ok(())
 }
 
-fn validate_template_cargo_toml(template_dir: &Path) -> Result<String, AirlockFault> {
+fn validate_template_cargo_toml(
+    template_dir: &Path,
+    expected_name: &str,
+    expected_dep: &str,
+) -> Result<String, AirlockFault> {
     let cargo_path = template_dir.join("Cargo.toml");
     assert_regular_file(&cargo_path)?;
     let raw = fs::read_to_string(&cargo_path).map_err(|err| {
@@ -824,6 +927,15 @@ fn validate_template_cargo_toml(template_dir: &Path) -> Result<String, AirlockFa
                 "template Cargo.toml missing package.name",
             )
         })?;
+    if name != expected_name {
+        return Err(AirlockFault::new(
+            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+            0,
+            0,
+            0,
+            format!("template Cargo.toml package.name {name:?} must be {expected_name:?}"),
+        ));
+    }
     if pkg.get("build").and_then(toml::Value::as_bool) != Some(false) {
         return Err(AirlockFault::new(
             ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
@@ -852,6 +964,27 @@ fn validate_template_cargo_toml(template_dir: &Path) -> Result<String, AirlockFa
             0,
             0,
             "template Cargo.toml must set lib.proc-macro = false",
+        ));
+    }
+    let deps = doc
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            AirlockFault::new(
+                ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                0,
+                0,
+                0,
+                "template Cargo.toml missing [dependencies]",
+            )
+        })?;
+    if deps.len() != 1 || !deps.contains_key(expected_dep) {
+        return Err(AirlockFault::new(
+            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+            deps.len() as u64,
+            1,
+            0,
+            format!("template Cargo.toml must depend strictly on {expected_dep:?}"),
         ));
     }
     Ok(name.to_string())
@@ -933,28 +1066,7 @@ pub fn check_submitted_dir(
         ));
     }
 
-    let cargo_raw = fs::read_to_string(dir.join("Cargo.toml")).map_err(|err| {
-        AirlockFault::new(
-            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
-            0,
-            0,
-            0,
-            format!("failed to read Cargo.toml: {err}"),
-        )
-    })?;
-    let expected_cargo = canonical_crate_cargo_toml(&snake_slug);
-    if cargo_raw.contains('\r')
-        || cargo_raw.trim_end_matches('\n') != expected_cargo.trim_end_matches('\n')
-    {
-        return Err(AirlockFault::new(
-            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
-            0,
-            0,
-            0,
-            "Cargo.toml must match the locked Construct v1 template verbatim",
-        ));
-    }
-
+    // Read and validate manifest.json FIRST so abi_version (1 | 2) dispatches Cargo.toml and AST checks.
     let manifest_raw = fs::read_to_string(dir.join("manifest.json")).map_err(|err| {
         AirlockFault::new(
             ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
@@ -973,6 +1085,22 @@ pub fn check_submitted_dir(
             format!("manifest.json is not valid JSON: {err}"),
         )
     })?;
+    let abi_version = match manifest
+        .get("abi_version")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(1) => 1_u8,
+        Some(2) => 2_u8,
+        other => {
+            return Err(AirlockFault::new(
+                ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                other.unwrap_or(0),
+                2,
+                0,
+                format!("manifest.json abi_version {other:?} is not supported (expected 1 or 2)"),
+            ));
+        }
+    };
     let manifest_slug = manifest
         .get("slug")
         .and_then(serde_json::Value::as_str)
@@ -987,6 +1115,28 @@ pub fn check_submitted_dir(
         ));
     }
 
+    let cargo_raw = fs::read_to_string(dir.join("Cargo.toml")).map_err(|err| {
+        AirlockFault::new(
+            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+            0,
+            0,
+            0,
+            format!("failed to read Cargo.toml: {err}"),
+        )
+    })?;
+    let expected_cargo = canonical_crate_cargo_toml_for_abi(&snake_slug, abi_version)?;
+    if cargo_raw.contains('\r')
+        || cargo_raw.trim_end_matches('\n') != expected_cargo.trim_end_matches('\n')
+    {
+        return Err(AirlockFault::new(
+            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+            0,
+            0,
+            0,
+            format!("Cargo.toml must match the locked ABI v{abi_version} template verbatim"),
+        ));
+    }
+
     let source_bytes = fs::read(dir.join("src/lib.rs")).map_err(|err| {
         AirlockFault::new(
             ArtifactFaultCode::RustSyntaxError,
@@ -996,12 +1146,13 @@ pub fn check_submitted_dir(
             format!("failed to read src/lib.rs: {err}"),
         )
     })?;
-    let ast_nodes = check_source(&source_bytes)?;
+    let ast_nodes = check_source(&source_bytes, abi_version)?;
 
     Ok(ConstructReport {
         ok: true,
         slug,
         crate_name: snake_slug,
+        abi_version,
         source_bytes: source_bytes.len(),
         ast_nodes,
     })
@@ -1083,12 +1234,22 @@ fn collect_entries_no_follow(
     Ok(())
 }
 
-/// Validates raw `src/lib.rs` bytes against the pre-`syn` ASCII/comment gate and strict AST rules.
+/// Validates raw `src/lib.rs` bytes against the pre-`syn` ASCII/comment gate and strict AST rules
+/// for `abi_version` (`1` for Construct ABI v1, `2` for Reflex ABI v2).
 /// Returns total visited AST node count on success.
 ///
 /// # Errors
 /// Returns [`AirlockFault`] with code `201..=209` and 1-indexed `fault_line`.
-pub fn check_source(bytes: &[u8]) -> Result<usize, AirlockFault> {
+pub fn check_source(bytes: &[u8], abi_version: u8) -> Result<usize, AirlockFault> {
+    if abi_version != 1 && abi_version != 2 {
+        return Err(AirlockFault::new(
+            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+            u64::from(abi_version),
+            2,
+            0,
+            format!("unsupported abi_version {abi_version} (expected 1 or 2)"),
+        ));
+    }
     if bytes.len() > MAX_SOURCE_BYTES {
         return Err(AirlockFault::new(
             ArtifactFaultCode::MissingRequiredEntrypointOrDosCap,
@@ -1190,7 +1351,7 @@ pub fn check_source(bytes: &[u8]) -> Result<usize, AirlockFault> {
         ));
     }
 
-    let mut visitor = AirlockVisitor::default();
+    let mut visitor = AirlockVisitor::new(abi_version);
     visitor.check_file(&file)?;
     Ok(visitor.ast_nodes)
 }
@@ -1258,12 +1419,12 @@ const FORBIDDEN_MACRO_NAMES: &[&str] = &[
     "unreachable",
 ];
 
-#[derive(Default)]
 struct AirlockVisitor {
+    abi_version: u8,
     fault: Option<AirlockFault>,
     ast_nodes: usize,
     in_const_context: bool,
-    cz_tick_count: usize,
+    entrypoint_count: usize,
     panic_handler_count: usize,
     const_ints: BTreeMap<String, u64>,
     type_aliases: BTreeMap<String, Vec<String>>,
@@ -1271,6 +1432,27 @@ struct AirlockVisitor {
 }
 
 impl AirlockVisitor {
+    fn new(abi_version: u8) -> Self {
+        Self {
+            abi_version,
+            fault: None,
+            ast_nodes: 0,
+            in_const_context: false,
+            entrypoint_count: 0,
+            panic_handler_count: 0,
+            const_ints: BTreeMap::new(),
+            type_aliases: BTreeMap::new(),
+            allowed_attr_spans: BTreeSet::new(),
+        }
+    }
+
+    const fn expected_entry_name(&self) -> &'static str {
+        if self.abi_version == 2 {
+            "cz_decide"
+        } else {
+            "cz_tick"
+        }
+    }
     fn fail(
         &mut self,
         code: ArtifactFaultCode,
@@ -1557,13 +1739,18 @@ impl AirlockVisitor {
             return Err(fault);
         }
 
-        if self.cz_tick_count != 1 {
+        if self.entrypoint_count != 1 {
+            let msg = if self.abi_version == 2 {
+                "exactly one #[unsafe(no_mangle)] pub extern \"C\" fn cz_decide() -> i64 entrypoint is required"
+            } else {
+                "exactly one #[unsafe(no_mangle)] pub extern \"C\" fn cz_tick() entrypoint is required"
+            };
             return Err(AirlockFault::new(
                 ArtifactFaultCode::MissingRequiredEntrypointOrDosCap,
-                self.cz_tick_count as u64,
+                self.entrypoint_count as u64,
                 1,
                 1,
-                "exactly one #[unsafe(no_mangle)] pub extern \"C\" fn cz_tick() entrypoint is required",
+                msg,
             ));
         }
         if self.panic_handler_count != 1 {
@@ -1627,21 +1814,31 @@ impl AirlockVisitor {
             return;
         }
 
-        if has_no_mangle || item_fn.sig.ident == "cz_tick" {
-            // Must be strictly `#[unsafe(no_mangle)] pub extern "C" fn cz_tick()`.
+        let expected_entry = self.expected_entry_name();
+        if has_no_mangle || item_fn.sig.ident == "cz_tick" || item_fn.sig.ident == "cz_decide" {
+            let valid_return = if self.abi_version == 2 {
+                is_i64_return(&item_fn.sig.output)
+            } else {
+                matches!(item_fn.sig.output, ReturnType::Default)
+            };
             if !has_no_mangle
-                || item_fn.sig.ident != "cz_tick"
+                || item_fn.sig.ident != expected_entry
                 || !matches!(item_fn.vis, Visibility::Public(_))
                 || !is_c_abi(item_fn.sig.abi.as_ref())
                 || !item_fn.sig.inputs.is_empty()
-                || !matches!(item_fn.sig.output, ReturnType::Default)
+                || !valid_return
             {
+                let msg = if self.abi_version == 2 {
+                    "#[unsafe(no_mangle)] is allowed strictly on `pub extern \"C\" fn cz_decide() -> i64`"
+                } else {
+                    "#[unsafe(no_mangle)] is allowed strictly on `pub extern \"C\" fn cz_tick()`"
+                };
                 self.fail(
                     ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
                     0,
                     0,
                     line,
-                    "#[unsafe(no_mangle)] is allowed strictly on `pub extern \"C\" fn cz_tick()`",
+                    msg,
                 );
                 return;
             }
@@ -1654,12 +1851,12 @@ impl AirlockVisitor {
                         0,
                         0,
                         span_line(attr.pound_token.span),
-                        "forbidden attribute on cz_tick",
+                        format!("forbidden attribute on {expected_entry}"),
                     );
                     return;
                 }
             }
-            self.cz_tick_count += 1;
+            self.entrypoint_count += 1;
             return;
         }
 
@@ -1788,105 +1985,9 @@ impl AirlockVisitor {
         let Some(first) = segments.first().map(String::as_str) else {
             return;
         };
-        if first == "std" || first == "alloc" {
-            self.fail(
-                ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
-                0,
-                0,
-                line,
-                format!("references to `{first}` are forbidden"),
-            );
-            return;
-        }
 
-        // Check any segment for float/SIMD type or module names.
-        for seg in segments {
-            if FLOAT_OR_SIMD_IDENTS.contains(&seg.as_str()) {
-                self.fail(
-                    ArtifactFaultCode::ForbiddenFloatOrSimdSyntax,
-                    0,
-                    0,
-                    line,
-                    format!("float or SIMD identifier `{seg}` is forbidden"),
-                );
-                return;
-            }
-        }
-
-        // Normalize optional leading `core::` for restricted module checks.
-        let tail: &[String] = if first == "core" {
-            &segments[1..]
-        } else {
-            segments
-        };
-
-        if let Some(mod_name) = tail.first().map(String::as_str) {
-            match mod_name {
-                "ptr" | "ffi" => {
-                    self.fail(
-                        ArtifactFaultCode::ForbiddenUnsafeCode,
-                        0,
-                        0,
-                        line,
-                        format!("core::{mod_name} is forbidden"),
-                    );
-                    return;
-                }
-                "arch" => {
-                    let allowed_unreachable =
-                        tail.len() == 3 && tail[1] == "wasm32" && tail[2] == "unreachable";
-                    if !allowed_unreachable {
-                        self.fail(
-                            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
-                            0,
-                            0,
-                            line,
-                            "only core::arch::wasm32::unreachable is allowed under core::arch",
-                        );
-                        return;
-                    }
-                }
-                "panic" => {
-                    if tail.get(1).map(String::as_str) == Some("Location") {
-                        self.fail(
-                            ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
-                            0,
-                            0,
-                            line,
-                            "core::panic::Location is forbidden",
-                        );
-                        return;
-                    }
-                }
-                "mem" => {
-                    if matches!(
-                        tail.get(1).map(String::as_str),
-                        Some("transmute" | "transmute_copy" | "zeroed" | "uninitialized")
-                    ) {
-                        self.fail(
-                            ArtifactFaultCode::ForbiddenUnsafeCode,
-                            0,
-                            0,
-                            line,
-                            "unsafe core::mem primitives are forbidden",
-                        );
-                        return;
-                    }
-                }
-                "hint" if tail.get(1).map(String::as_str) == Some("unreachable_unchecked") => {
-                    self.fail(
-                        ArtifactFaultCode::ForbiddenUnsafeCode,
-                        0,
-                        0,
-                        line,
-                        "core::hint::unreachable_unchecked is forbidden",
-                    );
-                    return;
-                }
-                _ => {}
-            }
-        }
-
+        // Check forbidden core macro references before generic segment checks so `core::stringify`
+        // reports ForbiddenMacroOrInclude (204).
         if first == "core" && segments.len() == 2 {
             let name = segments[1].as_str();
             if FORBIDDEN_MACRO_NAMES.contains(&name) {
@@ -1897,6 +1998,121 @@ impl AirlockVisitor {
                     line,
                     format!("importing or referencing macro `core::{name}` is forbidden"),
                 );
+                return;
+            }
+        }
+
+        let is_exact_wasm_unreachable = segments.len() == 4
+            && segments[0] == "core"
+            && segments[1] == "arch"
+            && segments[2] == "wasm32"
+            && segments[3] == "unreachable";
+        let is_exact_abi_v2_cell = self.abi_version == 2
+            && segments.len() == 2
+            && segments[0] == "cz_abi_v2"
+            && segments[1] == "cell";
+
+        // Scan EVERY path segment to close any aliasing or qualified-path bypass (`R1-04`).
+        for seg in segments {
+            let s = seg.as_str();
+            if s == "std" || s == "alloc" {
+                self.fail(
+                    ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                    0,
+                    0,
+                    line,
+                    format!("references to `{s}` are forbidden"),
+                );
+                return;
+            }
+            if FLOAT_OR_SIMD_IDENTS.contains(&s) {
+                self.fail(
+                    ArtifactFaultCode::ForbiddenFloatOrSimdSyntax,
+                    0,
+                    0,
+                    line,
+                    format!("float or SIMD identifier `{s}` is forbidden"),
+                );
+                return;
+            }
+            if matches!(
+                s,
+                "ptr" | "ffi" | "zeroed" | "uninitialized" | "unreachable_unchecked"
+            ) || s.starts_with("transmute")
+            {
+                self.fail(
+                    ArtifactFaultCode::ForbiddenUnsafeCode,
+                    0,
+                    0,
+                    line,
+                    format!("unsafe path segment `{s}` is forbidden"),
+                );
+                return;
+            }
+            if matches!(s, "Location" | "memory_grow" | "memory_size") {
+                self.fail(
+                    ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                    0,
+                    0,
+                    line,
+                    format!("disallowed path segment `{s}` is forbidden"),
+                );
+                return;
+            }
+            if (s == "arch" || s == "wasm32") && !is_exact_wasm_unreachable {
+                self.fail(
+                    ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                    0,
+                    0,
+                    line,
+                    "only core::arch::wasm32::unreachable is allowed under core::arch",
+                );
+                return;
+            }
+            if self.abi_version == 2 {
+                if s == "cz_abi_v1" {
+                    self.fail(
+                        ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                        0,
+                        0,
+                        line,
+                        "cross-ABI reference to `cz_abi_v1` is forbidden in ABI v2",
+                    );
+                    return;
+                }
+                if matches!(
+                    s,
+                    "sync" | "atomic" | "UnsafeCell" | "Cell" | "RefCell" | "OnceCell" | "OnceLock"
+                ) || s.starts_with("Atomic")
+                {
+                    self.fail(
+                        ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                        0,
+                        0,
+                        line,
+                        format!("interior mutability/atomic segment `{s}` is forbidden in ABI v2"),
+                    );
+                    return;
+                }
+                if s == "cell" && segments.len() >= 2 && !is_exact_abi_v2_cell {
+                    self.fail(
+                        ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                        0,
+                        0,
+                        line,
+                        "interior mutability module `cell` is forbidden in ABI v2",
+                    );
+                    return;
+                }
+            } else if s == "cz_abi_v2" {
+                self.fail(
+                    ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                    0,
+                    0,
+                    line,
+                    "cross-ABI reference to `cz_abi_v2` is forbidden in ABI v1",
+                );
+                return;
             }
         }
     }
@@ -1920,6 +2136,13 @@ impl AirlockVisitor {
                 prefix.push(r.ident.to_string());
                 self.check_path_segments(prefix, span_line(r.ident.span()));
                 prefix.pop();
+                self.fail(
+                    ArtifactFaultCode::ForbiddenAttributeOrItemOrManifest,
+                    0,
+                    0,
+                    span_line(r.as_token.span),
+                    "renaming imports (`use ... as ...`) is forbidden",
+                );
             }
             UseTree::Glob(g) => {
                 self.fail(
@@ -2504,6 +2727,16 @@ fn is_panic_info_arg(arg: &FnArg) -> bool {
 
 fn is_never_return(output: &ReturnType) -> bool {
     matches!(output, ReturnType::Type(_, ty) if matches!(&**ty, Type::Never(_)))
+}
+
+fn is_i64_return(output: &ReturnType) -> bool {
+    let ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    let Type::Path(ty_path) = &**ty else {
+        return false;
+    };
+    ty_path.qself.is_none() && ty_path.path.is_ident("i64")
 }
 
 fn eval_const_u64(expr: &Expr, const_ints: &BTreeMap<String, u64>) -> Option<u64> {

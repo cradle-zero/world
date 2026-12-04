@@ -113,3 +113,30 @@ test("parent traversal (..) and raw diff parser edge cases fail closed", () => {
   assert.equal(parsed[0].newMode, "120000");
   assert.ok(guard(parsed).some((p) => p.includes("mode 120000")));
 });
+
+test("submitted ABI v2 reflex brain follows unified 3-file rule and cannot touch abi-v2 or templates", () => {
+  assert.deepEqual(
+    guard([
+      "constructs/submitted/vent-forager/Cargo.toml",
+      "constructs/submitted/vent-forager/manifest.json",
+      "constructs/submitted/vent-forager/src/lib.rs",
+      "constructs/Cargo.toml",
+      "constructs/Cargo.lock",
+    ]),
+    [],
+  );
+
+  const abiTouch = guard([
+    "constructs/submitted/vent-forager/src/lib.rs",
+    "constructs/abi-v2/src/lib.rs",
+  ]);
+  assert.equal(abiTouch.length, 1);
+  assert.match(abiTouch[0], /constructs\/abi-v2\/src\/lib\.rs/);
+
+  const templateTouch = guard([
+    "constructs/submitted/vent-forager/src/lib.rs",
+    "constructs/templates/reflex-v2/src/lib.rs",
+  ]);
+  assert.equal(templateTouch.length, 1);
+  assert.match(templateTouch[0], /constructs\/templates\/reflex-v2\/src\/lib\.rs/);
+});

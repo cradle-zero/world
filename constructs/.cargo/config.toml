@@ -2,9 +2,9 @@
 target = "wasm32-unknown-unknown"
 
 [target.wasm32-unknown-unknown]
-# 16 KiB stack and a hard two-page (128 KiB) memory ceiling.
+# 16 KiB stack and stripped custom sections; per-member --max-memory (and --export=__stack_pointer
+# for ABI v2) are supplied via CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS during builds.
 rustflags = [
   "-C", "link-arg=-zstack-size=16384",
-  "-C", "link-arg=--max-memory=131072",
   "-C", "link-arg=--strip-all",
 ]

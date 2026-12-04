@@ -12,3 +12,14 @@ dependencies = [
 [[package]]
 name = "cz_abi_v1"
 version = "1.0.0"
+
+[[package]]
+name = "cz_abi_v2"
+version = "2.0.0"
+
+[[package]]
+name = "reflex_v2_template"
+version = "0.1.0"
+dependencies = [
+ "cz_abi_v2",
+]

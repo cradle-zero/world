@@ -1,0 +1,8 @@
+{
+  "abi_version": 2,
+  "slug": "reflex-v2-template",
+  "author_id": "cradlezero",
+  "gas_limit": 10000,
+  "royalty_bps": 0,
+  "memory_page_limit": 1
+}

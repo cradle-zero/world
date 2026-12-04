@@ -1,0 +1,8 @@
+[package]
+name = "cz_abi_v2"
+version = "2.0.0"
+description = "Reflex Cortex ABI v2 host calls, typed sensor constants, and action encoders. Published versions never change."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file = "../../LICENSE.md"

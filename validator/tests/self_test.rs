@@ -1,7 +1,7 @@
-//! The validator must accept a minimal good Construct and reject every known bad shape,
-//! maintaining 100% 13-section parity with `cz_engine::vm`.
+//! The validator must accept minimal good Construct v1 and Reflex v2 modules and reject every
+//! known bad shape, maintaining 100% 13-section parity with `cz_engine::vm`.
 
-use cz_validator::check;
+use cz_validator::{check, check_v2};
 
 fn module(text: &str) -> Vec<u8> {
     wat::parse_str(text).expect("test module parses")
@@ -39,6 +39,18 @@ const GOOD: &str = r#"(module
   (memory (export "memory") 1 1)
   (func (export "cz_tick") (drop (call 0 (i64.const 1000)))))"#;
 
+const GOOD_V2: &str = r#"(module
+  (import "cz_v2" "cz_v2_vital" (func (param i32) (result i64)))
+  (import "cz_v2" "cz_v2_radar" (func (param i32 i32 i32) (result i64)))
+  (import "cz_v2" "cz_v2_cell" (func (param i32 i32 i32) (result i64)))
+  (import "cz_v2" "cz_v2_scratch_read" (func (param i32) (result i64)))
+  (import "cz_v2" "cz_v2_scratch_write" (func (param i32 i64) (result i32)))
+  (memory (export "memory") 1 1)
+  (global (export "__stack_pointer") (mut i32) (i32.const 16384))
+  (func (export "cz_decide") (result i64)
+    (drop (call 0 (i32.const 0)))
+    (i64.const 0)))"#;
+
 #[test]
 fn accepts_a_minimal_construct() {
     assert_eq!(check(&module(GOOD), 1), Ok(()));
@@ -59,6 +71,14 @@ fn rejects(text: &str, needle: &str) {
     assert!(
         issues.iter().any(|issue| issue.contains(needle)),
         "expected an issue containing {needle:?}, got {issues:?}"
+    );
+}
+
+fn rejects_v2(text: &str, limit: u64, needle: &str) {
+    let issues = check_v2(&module(text), limit).expect_err("v2 module must be rejected");
+    assert!(
+        issues.iter().any(|issue| issue.contains(needle)),
+        "expected a v2 issue containing {needle:?}, got {issues:?}"
     );
 }
 
@@ -164,8 +184,8 @@ fn vector_8_rejects_custom_section_unconditionally() {
     let with_custom = append_custom_section(&module(GOOD), "x", &[1]);
     let issues = check(&with_custom, 1).expect_err("1-byte custom section must fail");
     assert!(
-        issues.iter().any(|issue| issue.contains("402")),
-        "expected 402 custom section issue, got {issues:?}"
+        issues.iter().any(|issue| issue.contains("(402)")),
+        "expected (402) custom section issue, got {issues:?}"
     );
 }
 
@@ -311,4 +331,191 @@ fn rejects_exported_global_name_over_64_bytes() {
         "(module (global (export \"{bad_name}\") i32 (i32.const 0)) (func (export \"cz_tick\")))"
     );
     rejects(&imm_bad_wat, "limit is 64");
+}
+
+// ---------------------------------------------------------------------------
+// ABI v2 (`cz_v2`) Reflex validator parity and red-team tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v2_accepts_minimal_reflex_with_or_without_stack_pointer_export() {
+    assert_eq!(check_v2(&module(GOOD_V2), 1), Ok(()));
+    assert!(
+        check(&module(GOOD_V2), 1).is_err(),
+        "v2 module must fail v1 check"
+    );
+    assert!(
+        check_v2(&module(GOOD), 1).is_err(),
+        "v1 module must fail v2 check"
+    );
+
+    let unexported_sp = r#"(module
+      (memory (export "memory") 1 1)
+      (global (mut i32) (i32.const 16384))
+      (func (export "cz_decide") (result i64) (i64.const 0)))"#;
+    assert_eq!(check_v2(&module(unexported_sp), 1), Ok(()));
+
+    // Active data segment targeting memory 0 with i32.const offset is permitted.
+    let active_data = r#"(module
+      (memory (export "memory") 1 1)
+      (data (i32.const 0) "abcd")
+      (func (export "cz_decide") (result i64) (i64.const 0)))"#;
+    assert_eq!(check_v2(&module(active_data), 1), Ok(()));
+}
+
+#[test]
+fn v2_rejects_custom_section_with_402() {
+    let with_custom = append_custom_section(&module(GOOD_V2), "name", &[0, 1, 2]);
+    let issues = check_v2(&with_custom, 1).expect_err("custom section must fail");
+    assert!(
+        issues.iter().any(|issue| issue.contains("(402)")),
+        "expected (402), got {issues:?}"
+    );
+}
+
+#[test]
+fn v2_rejects_cross_abi_cz_v1_import_with_405() {
+    rejects_v2(
+        r#"(module
+          (import "cz_v1" "cz_v1_draw_joules" (func (param i64) (result i64)))
+          (memory (export "memory") 1 1)
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(405)",
+    );
+}
+
+#[test]
+fn v2_rejects_passive_data_and_datacount_with_403() {
+    // Passive data segment triggers both passive DataSection and DataCountSection -> (403).
+    rejects_v2(
+        r#"(module
+          (memory (export "memory") 1 1)
+          (data "secret")
+          (func (export "cz_decide") (result i64)
+            (data.drop 0)
+            (i64.const 0)))"#,
+        1,
+        "(403)",
+    );
+}
+
+#[test]
+fn v2_rejects_passive_and_declarative_element_segments_with_403() {
+    rejects_v2(
+        r#"(module
+          (table 1 1 funcref)
+          (func $f)
+          (elem func $f)
+          (func (export "cz_decide") (result i64)
+            (elem.drop 0)
+            (i64.const 0)))"#,
+        1,
+        "(403)",
+    );
+    rejects_v2(
+        r#"(module
+          (func $f)
+          (elem declare func $f)
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(403)",
+    );
+}
+
+#[test]
+fn v2_rejects_exported_and_hidden_mutable_globals_with_404() {
+    // Exported mutable global at index 1 (would be allowed in v1, unconditionally banned in v2).
+    rejects_v2(
+        r#"(module
+          (memory (export "memory") 1 1)
+          (global (export "__stack_pointer") (mut i32) (i32.const 16384))
+          (global (export "state") (mut i64) (i64.const 0))
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(404)",
+    );
+    // Exported mutable global 0 with type i64 (not mut i32).
+    rejects_v2(
+        r#"(module
+          (memory (export "memory") 1 1)
+          (global (export "__stack_pointer") (mut i64) (i64.const 0))
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(404)",
+    );
+    // Unexported mutable global 1.
+    rejects_v2(
+        r#"(module
+          (memory (export "memory") 1 1)
+          (global (mut i32) (i32.const 16384))
+          (global (mut i32) (i32.const 0))
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(404)",
+    );
+}
+
+#[test]
+fn v2_rejects_unauthorized_exports_and_bad_stack_pointer_with_405() {
+    // __stack_pointer referencing immutable global 0.
+    rejects_v2(
+        r#"(module
+          (memory (export "memory") 1 1)
+          (global (export "__stack_pointer") i32 (i32.const 16384))
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(405)",
+    );
+    // Unauthorized immutable global export.
+    rejects_v2(
+        r#"(module
+          (memory (export "memory") 1 1)
+          (global (export "const_g") i32 (i32.const 0))
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(405)",
+    );
+    // Wrong cz_decide signature () -> ().
+    rejects_v2(
+        r#"(module
+          (memory (export "memory") 1 1)
+          (func (export "cz_decide")))"#,
+        1,
+        "(405)",
+    );
+}
+
+#[test]
+fn v2_rejects_memory_over_limit_unexported_memory_start_and_floats() {
+    rejects_v2(
+        r#"(module
+          (memory (export "memory") 1 2)
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(406)",
+    );
+    rejects_v2(
+        r#"(module
+          (memory 1 1)
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(406)",
+    );
+    rejects_v2(
+        r#"(module
+          (func $s)
+          (start $s)
+          (func (export "cz_decide") (result i64) (i64.const 0)))"#,
+        1,
+        "(403)",
+    );
+    rejects_v2(
+        r#"(module
+          (func (export "cz_decide") (result i64)
+            (drop (f64.const 1.5))
+            (i64.const 0)))"#,
+        1,
+        "(403)",
+    );
 }
