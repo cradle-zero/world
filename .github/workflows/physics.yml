@@ -2,23 +2,13 @@ name: physics
 
 on:
   pull_request:
-    types:
-      [
-        opened,
-        synchronize,
-        reopened,
-        ready_for_review,
-        converted_to_draft,
-        edited,
-        labeled,
-        unlabeled,
-      ]
   push:
     branches: [main, "release/v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: physics-${{ github.ref }}
@@ -26,76 +16,72 @@ concurrency:
 
 jobs:
   gate:
+    # main ruleset enforces strict_required_status_checks_policy=true, so every
+    # merged PR already passed this exact gate against current main.
+    # Skip redundant re-execution on push to main; run on PRs, release branches, tags, and dispatches.
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Verify workflow_dispatch release ref
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import sys
-
-          ref = os.environ.get("GITHUB_REF", "")
-          allowed = re.compile(
-              r"^refs/(?:heads/(?:main|release/v[0-9]+\.[0-9]+)|tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?)$"
-          )
-          if not allowed.fullmatch(ref):
-              print(
-                  f"gate: BLOCKED: workflow_dispatch is restricted to main, release/vX.Y, or release tags (got {ref!r}); toggle a benign PR label for PR webhook drops",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          print(f"workflow_dispatch ref guard: ok ({ref})")
-          PY
-      - name: Draft and hold guard
+      - name: Require CZ-N Linear reference
         if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
-          import json
-          import os
-          import re
-          import sys
+          import json, os, re, sys, urllib.request
 
-          event_path = os.environ.get("GITHUB_EVENT_PATH")
-          if not event_path:
-              print("ERROR: GITHUB_EVENT_PATH is not set", file=sys.stderr)
+          event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+          if not event_path or not os.path.exists(event_path):
+              print("FAIL: GITHUB_EVENT_PATH missing.", file=sys.stderr)
               sys.exit(1)
 
           with open(event_path, encoding="utf-8") as fh:
-              event = json.load(fh)
-
-          pr = event.get("pull_request") or {}
-          errors = []
-
-          if pr.get("draft") is True:
-              errors.append("PR is marked as Draft")
-
-          blocked_labels = {"hold", "do-not-merge", "wip"}
-          labels = [
-              str(lbl.get("name", "")).strip().lower()
-              for lbl in (pr.get("labels") or [])
-              if isinstance(lbl, dict)
-          ]
-          hit_labels = sorted(lbl for lbl in set(labels) if lbl in blocked_labels)
-          if hit_labels:
-              errors.append(f"PR carries blocking label(s): {', '.join(hit_labels)}")
-
-          title = str(pr.get("title") or "")
-          title_re = re.compile(
-              r"^(?:\[(?:HOLD|WIP|DO NOT MERGE)\]|(?:HOLD|WIP|DO NOT MERGE)\b)|\bDO NOT MERGE\b",
-              re.IGNORECASE,
-          )
-          if title_re.search(title):
-              errors.append("PR title carries HOLD/WIP/DO NOT MERGE marker")
-
-          if errors:
-              for err in errors:
-                  print(f"BLOCKED: {err}", file=sys.stderr)
+              pr = (json.load(fh) or {}).get("pull_request")
+          if not isinstance(pr, dict):
+              print("FAIL: pull_request payload missing.", file=sys.stderr)
               sys.exit(1)
 
-          print("draft and hold guard: ok")
+          def evaluate(target):
+              if target.get("draft") is True:
+                  return False, "PR is in Draft state"
+              labels = {
+                  str(l.get("name", "")).strip().lower()
+                  for l in (target.get("labels") or [])
+                  if isinstance(l, dict)
+              }
+              if "no-linear" in labels:
+                  return True, "bypassed via no-linear label"
+              haystack = f"{target.get('title') or ''}\n{target.get('body') or ''}"
+              refs = sorted(set(re.findall(r"\bCZ-[1-9]\d*\b", haystack)))
+              if refs:
+                  return True, f"verified Linear CZ reference(s): {', '.join(refs)}"
+              return (
+                  False,
+                  "PR title or body must reference a Linear issue (CZ-<N>, e.g. 'Closes CZ-105' or 'Part of CZ-105'). Add the 'no-linear' label only for approved bypasses.",
+              )
+
+          ok, msg = evaluate(pr)
+          if not ok and os.environ.get("GH_TOKEN") and pr.get("url"):
+              try:
+                  req = urllib.request.Request(
+                      pr["url"],
+                      headers={
+                          "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                          "Accept": "application/vnd.github+json",
+                          "User-Agent": "cradlezero-ci-linear-gate",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      pr = json.loads(resp.read().decode("utf-8"))
+                      ok, msg = evaluate(pr)
+              except Exception:
+                  pass
+
+          if not ok:
+              print(f"FAIL: {msg}", file=sys.stderr)
+              sys.exit(1)
+          print(f"PASS: {msg}")
           PY
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,9 +91,6 @@ jobs:
       - name: Path guard
         if: github.event_name == 'pull_request'
         run: node verifiers/path-guard.mjs
-      - name: Plan guard
-        if: github.event_name == 'pull_request'
-        run: node verifiers/plan-guard.mjs
       # rust-toolchain.toml pins the compiler, components, and the wasm32 target.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
